@@ -3,7 +3,9 @@
 #include <implot.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <vector>
 
 namespace iqforge {
 
@@ -49,6 +51,42 @@ void plotIQLines(const char* plotId, const Sample* data, size_t count, TimeDomai
           ImPlot::PlotScatter(idQ, &cx, &cq, 1);
           ImPlot::Annotation(cx, ci, col, ImVec2(10, -10), true, "M%d I=%.4g", i + 1, ci);
           ImPlot::Annotation(cx, cq, col, ImVec2(10, 10), true, "M%d Q=%.4g", i + 1, cq);
+        }
+      });
+}
+
+void plotAmplitudeLine(const char* plotId, const Sample* data, size_t count, TimeDomainViewState& view,
+                       bool resetView, SharedXAxisLink& xLink, TimeMarkerState& markers,
+                       TimeRangeSelection& rangeSel) {
+  // Reused scratch buffer, like plot_phase.cpp/plot_instfreq.cpp -- safe
+  // because the containing panel draws one plot at a time on the GUI thread.
+  static std::vector<float> magnitude;
+  magnitude.resize(count);
+  for (size_t i = 0; i < count; ++i) magnitude[i] = std::abs(data[i]);
+
+  drawLineView(
+      plotId, "|A|", count, resetView, view, xLink, markers, rangeSel,
+      [&](double& lo, double& hi) {
+        auto [minIt, maxIt] = std::minmax_element(magnitude.begin(), magnitude.end());
+        // Include zero so the envelope always reads as an absolute level,
+        // not a zoomed-in wiggle floating far above the baseline.
+        lo = std::min(0.0, static_cast<double>(*minIt));
+        hi = static_cast<double>(*maxIt);
+      },
+      [&]() {
+        ImPlot::PlotLine("|A|", magnitude.data(), static_cast<int>(count));
+
+        for (int i = 0; i < kMaxTimeMarkers; ++i) {
+          const TimeMarker& m = markers.markers[i];
+          if (!m.active || static_cast<size_t>(m.index) >= count) continue;
+          const ImVec4& col = timeMarkerColor(i);
+          double cx = static_cast<double>(m.index);
+          double cy = magnitude[m.index];
+          char id[24];
+          std::snprintf(id, sizeof id, "##marker_amp_%d", i);
+          ImPlot::SetNextMarkerStyle(ImPlotMarker_Circle, 6, col, 1.5f, col);
+          ImPlot::PlotScatter(id, &cx, &cy, 1);
+          ImPlot::Annotation(cx, cy, col, ImVec2(10, -10), true, "M%d |A|=%.4g", i + 1, cy);
         }
       });
 }

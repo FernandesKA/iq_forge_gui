@@ -94,14 +94,26 @@ void drawHelpPanel(AppState&) {
       "from TX's own IQ file source mode.",
       "Load works the same way as TX's IQ file Load: background thread, progress bar, optional resample-on-load, "
       "SigMF sample-rate/center-frequency recovery.",
+      "Timeline: Play/Pause plus a time slider that moves the plots through the whole recording; Restart returns "
+      "to the beginning. The slider is the window's right edge: moving it feeds newer samples in and drops older "
+      "ones, keeping the same window size all the way to the end of the file.",
+      "Recording amplitude: whole-file peak |A| overview. Left-drag selects a section and immediately opens it "
+      "(pauses playback and narrows the plot window to that span); a plain click just seeks there. Peak/RMS/Crest "
+      "for the selection are shown below, and Open selection reopens it.",
+      "View window: set the number of samples loaded at once (default 32768); Full file widens it to the whole "
+      "recording. Unlike TX/RX's rolling history it is not capped at 8192 samples, but very large windows redraw "
+      "more slowly.",
+      "Time-domain zoom/pan in Signal Viewer loads more of the recording: zooming out past the loaded window grows "
+      "it automatically, and dragging left/right shifts the window through the file (new samples enter on one side, "
+      "old ones drop off the other) while keeping the same scale.",
       "Save writes exactly what's currently loaded (already resampled, if that was enabled) as SigMF or raw "
       "CF32 -- resample on load first if you want the saved file at a different rate.",
   });
 
   section("Plots -- TX / RX / Signal Viewer", {
-      "Each shows Spectrum, Waterfall, I/Q, Phase, and Instantaneous frequency, independently toggleable; "
-      "TX/RX show live device data (or an idle preview when nothing is actively streaming), Signal Viewer shows "
-      "whatever file is currently loaded.",
+      "Each shows Spectrum, Waterfall, I/Q, Amplitude, Phase, and Instantaneous frequency, independently "
+      "toggleable; TX/RX show live device data (or an idle preview when nothing is actively streaming), Signal "
+      "Viewer shows whatever file is currently loaded.",
       "Freeze: pauses just the display -- TX/RX/recording keep running underneath, so a signal can be inspected "
       "without it scrolling away.",
       "Ctrl+click a plot to place the selected marker (spectrum: M1..M4 with a Peak search; time-domain: M1..M4 "
@@ -110,8 +122,9 @@ void drawHelpPanel(AppState&) {
       "selection, or the equivalent readout for a spectrum band.",
       "Mouse wheel zooms the X axis, Shift+wheel zooms the Y axis; the H+/H-/V+/V- buttons and \"Fit signal\" do "
       "the same without needing the mouse over the plot.",
-      "Trigger (time-domain plots): like an oscilloscope trigger -- redraws a periodic signal at a fixed edge "
-      "crossing each frame instead of letting its phase drift/scroll.",
+      "Trigger (TX/RX time-domain plots): like an oscilloscope trigger -- redraws a periodic signal at a fixed edge "
+      "crossing each frame instead of letting its phase drift/scroll. Signal Viewer has no trigger sub-window; its "
+      "time-domain plots navigate the recording directly.",
   });
 
   section("SpectrumViewer (wideband sweep)", {

@@ -7,6 +7,7 @@ add_executable(iqforge_tests
   test_resampler.cpp
   test_async_iq_load.cpp
   test_app_settings.cpp
+  test_signal_viewer_timeline.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/../common/gui/src/app_state.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/../common/gui/src/app_settings.cpp
 )

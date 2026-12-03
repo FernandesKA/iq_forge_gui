@@ -28,6 +28,9 @@ namespace iqforge {
 // thread; device I/O threads only ever touch the RingBuffers below.
 struct AppState {
   static constexpr size_t kTimeDomainMaxSamples = 8192;
+  // Initial Signal Viewer window. It is not tied to TX/RX's rolling-history
+  // size above; the user can still widen it further manually.
+  static constexpr size_t kSignalViewerDefaultWindowSamples = 32768;
   static constexpr int kWaterfallMaxRows = 100;
 
   DeviceManager deviceManager;
@@ -246,6 +249,53 @@ struct AppState {
   std::deque<WaterfallRow> svWaterfallRows;
   bool svFrozen = false;
 
+  // --- Signal Viewer timeline / amplitude overview ---
+  // Absolute file offset of the *newest* sample shown (the right edge of the
+  // window / the playback cursor). The window keeps a fixed svWindowSamples
+  // length and slides forward by taking the next samples while dropping the
+  // oldest ones, rather than clamping its start at total - window: the
+  // cursor can travel through the whole recording, and near the beginning
+  // the window is simply not full yet.
+  size_t svPlayheadSample = 0;
+  // Absolute index of svTimeDomain[0] (the oldest sample in the loaded
+  // window). Together with svPlayheadSample this maps local plot coordinates
+  // back to positions in the recording, which is what lets zooming/panning
+  // the plots load more samples instead of showing empty space.
+  size_t svWindowStart = 0;
+  // How many samples the time-domain/spectrum views show at once. Unlike
+  // TX/RX this is not capped at kTimeDomainMaxSamples -- the loaded file is
+  // already in memory, and the user can widen the window manually to inspect
+  // a long burst or the whole recording.
+  size_t svWindowSamples = kSignalViewerDefaultWindowSamples;
+  // True while the timeline slider is being dragged -- freezes playback for
+  // that frame so the thumb doesn't fight an auto-advancing playhead.
+  bool svScrubbing = false;
+  // Peak |A| envelope of the whole loaded recording, one value per bucket
+  // (see rebuildSignalViewerAmplitude()). Drawn as the amplitude overview.
+  std::vector<float> svAmplitudeEnvelope;
+  // A sample range selected by Shift+dragging on the amplitude overview.
+  // "Go to selection" seeks svPlayheadSample to selStart and narrows
+  // svWindowSamples to the selected span.
+  bool svOverviewSelectionActive = false;
+  size_t svOverviewSelStart = 0;
+  size_t svOverviewSelEnd = 0;
+  // Last playhead position a waterfall row was pushed for, so a paused view
+  // doesn't keep appending identical rows. SIZE_MAX forces one after a seek.
+  size_t svLastWaterfallPlayhead = static_cast<size_t>(-1);
+
+  // Rebuilds svTimeDomain/svSpectrumDb from svSource->data() at the current
+  // playhead/window (wrapping at EOF when svLoop is on, clamping otherwise).
+  void refreshSignalViewerWindow();
+  // Moves the playhead to `sample` and refreshes the views immediately, so a
+  // slider/overview click is visible in the same frame. Also clears the
+  // waterfall and the FFT's running average, which no longer describe this
+  // part of the file.
+  void seekSignalViewer(size_t sample);
+  // Recomputes the whole-file peak |A| envelope used by the amplitude
+  // overview. Called once after a successful Load -- scanning a large file is
+  // not something to repeat per frame.
+  void rebuildSignalViewerAmplitude();
+
   enum class SvSaveFormat { Sigmf, Cf32Raw };
   SvSaveFormat svSaveFormat = SvSaveFormat::Sigmf;
   char svSavePathBuffer[512] = "";
@@ -292,8 +342,8 @@ struct AppState {
   // time-domain/spectrum/waterfall data.
   void updateDisplays();
 
-  // Applies a new FFT size to both txFft/rxFft (rebuilding their FFTW plans)
-  // and drops both waterfall row histories: plotWaterfall() flattens rows
+  // Applies a new FFT size to txFft/rxFft/svFft (rebuilding their FFTW plans)
+  // and drops the waterfall row histories: plotWaterfall() flattens rows
   // into a single fixed-stride buffer assuming every row is the same length
   // (see plot_waterfall.cpp), so leaving old-sized rows in the deque after
   // a resize would corrupt that flatten. No-op if newSize == fftSize.

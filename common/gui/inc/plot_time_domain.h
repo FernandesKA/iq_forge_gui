@@ -21,4 +21,12 @@ void plotIQLines(const char* plotId, const Sample* data, size_t count, TimeDomai
                  SharedXAxisLink& xLink, TimeMarkerState& markers, TimeRangeSelection& rangeSel,
                  const TriggerState& trig);
 
+// Draws the magnitude (|A| = sqrt(I^2 + Q^2)) of the same sample window, so
+// an amplitude envelope can be inspected without mentally combining the I
+// and Q traces. Shares the X link/markers/range selection with the I/Q,
+// phase and inst.-freq views.
+void plotAmplitudeLine(const char* plotId, const Sample* data, size_t count, TimeDomainViewState& view,
+                       bool resetView, SharedXAxisLink& xLink, TimeMarkerState& markers,
+                       TimeRangeSelection& rangeSel);
+
 } // namespace iqforge

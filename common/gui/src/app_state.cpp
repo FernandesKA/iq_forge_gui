@@ -124,20 +124,41 @@ void AppState::updateDisplays() {
   if (gotTx) pushWaterfallRow(txWaterfallRows, txSpectrumDb, kWaterfallMaxRows);
 
   // Signal Viewer has no "active" state to gate on (no device, no TX/RX) --
-  // whatever's loaded just previews continuously, same idle-preview trick as
-  // the TX file source above, until frozen or nothing is loaded.
-  bool gotSv = false;
-  if (!svFrozen && svSource) {
-    block.resize(kGeneratorPreviewSamples);
-    size_t got = svSource->generate(block.data(), block.size());
-    if (got > 0) {
-      block.resize(got);
-      gotSv = true;
-      appendTrim(svTimeDomain, block, kTimeDomainMaxSamples);
-      processSpectrum(svFft, block, svSpectrumDb);
+  // whatever's loaded previews continuously until frozen or nothing is
+  // loaded. Unlike TX/RX's rolling history, this is a timeline-driven view:
+  // the playhead advances through the whole file and the displayed window is
+  // rebuilt from svSource->data() at that offset, so the slider/amplitude
+  // overview can seek anywhere in the recording.
+  if (svSource) {
+    const size_t total = svSource->totalSamples();
+    bool advanced = false;
+    if (total > 0 && !svFrozen && !svScrubbing) {
+      // Advance the newest-sample cursor; the window slides with it and
+      // drops its oldest samples, so it can travel all the way to the end of
+      // the recording instead of stopping at total - window.
+      const size_t window = std::clamp(svWindowSamples, size_t{1}, total);
+      size_t next = svPlayheadSample + kGeneratorPreviewSamples;
+      if (svLoop) {
+        // Jump back to the start of the first full window rather than
+        // half-way into a wrapped one.
+        if (next >= total) next = std::min(window - 1, total - 1);
+      } else {
+        next = std::min(next, total - 1);
+      }
+      advanced = next != svPlayheadSample;
+      svPlayheadSample = next;
+    }
+    // When paused/frozen the window is already up to date (seekSignalViewer()
+    // refreshes it immediately), so skip rebuilding -- important now that a
+    // window can be as large as the whole recording.
+    if (advanced) {
+      refreshSignalViewerWindow();
+      if (svPlayheadSample != svLastWaterfallPlayhead) {
+        pushWaterfallRow(svWaterfallRows, svSpectrumDb, kWaterfallMaxRows);
+        svLastWaterfallPlayhead = svPlayheadSample;
+      }
     }
   }
-  if (gotSv) pushWaterfallRow(svWaterfallRows, svSpectrumDb, kWaterfallMaxRows);
 
   updateSweep();
 }
@@ -147,8 +168,106 @@ void AppState::setFftSize(int newSize) {
   fftSize = newSize;
   txFft.setFftSize(static_cast<size_t>(newSize));
   rxFft.setFftSize(static_cast<size_t>(newSize));
+  svFft.setFftSize(static_cast<size_t>(newSize));
   txWaterfallRows.clear();
   rxWaterfallRows.clear();
+  svWaterfallRows.clear();
+  // Recompute the Signal Viewer spectrum at the new width (it may be paused,
+  // in which case updateDisplays() won't rebuild it) and seed a fresh
+  // waterfall row -- plotWaterfall() assumes every row has the same length.
+  svLastWaterfallPlayhead = static_cast<size_t>(-1);
+  if (svSource) {
+    refreshSignalViewerWindow();
+    if (!svSpectrumDb.empty()) {
+      pushWaterfallRow(svWaterfallRows, svSpectrumDb, kWaterfallMaxRows);
+      svLastWaterfallPlayhead = svPlayheadSample;
+    }
+  }
+}
+
+void AppState::refreshSignalViewerWindow() {
+  svTimeDomain.clear();
+  svSpectrumDb.clear();
+  if (!svSource) return;
+  const SampleBuffer& data = svSource->data();
+  const size_t total = data.size();
+  if (total == 0) return;
+
+  // The Signal Viewer window is only bounded by the recording itself (unlike
+  // TX/RX's fixed rolling history), so the user can widen it to inspect a
+  // whole captured burst or the entire file at once.
+  const size_t window = std::clamp(svWindowSamples, size_t{1}, total);
+  svWindowSamples = window;
+
+  // svPlayheadSample is the newest sample (right edge of the window), so it
+  // can legitimately travel to total - 1; the start follows behind it.
+  if (svPlayheadSample >= total) {
+    svPlayheadSample = svLoop ? svPlayheadSample % total : total - 1;
+  }
+
+  // Keep the window contiguous in file order (no wrap across EOF) so
+  // svWindowStart + local plot coordinates always map to a real recording
+  // position -- required for zoom/pan to load neighbouring samples. If the
+  // window covers the whole recording there is nowhere to slide, so show it
+  // in order; near the beginning of a short file it simply isn't full yet.
+  size_t count = 0;
+  size_t start = 0;
+  if (window >= total) {
+    count = total;
+    start = 0;
+  } else {
+    count = std::min(window, svPlayheadSample + 1);
+    start = svPlayheadSample + 1 - count;
+  }
+  svWindowStart = start;
+  svTimeDomain.resize(count);
+  for (size_t i = 0; i < count; ++i) svTimeDomain[i] = data[start + i];
+
+  // Only the most recent fftSize-sized slice is needed for the spectrum
+  // (same "latest window" convention updateDisplays() uses for TX/RX).
+  const size_t n = std::min(svFft.fftSize(), count);
+  svFft.process(svTimeDomain.data() + (count - n), n, svSpectrumDb);
+}
+
+void AppState::seekSignalViewer(size_t sample) {
+  if (!svSource) return;
+  svPlayheadSample = sample;
+  // The old waterfall rows and running spectrum average belong to the part
+  // of the file we just left, not this one.
+  svWaterfallRows.clear();
+  svFft.resetAveraging();
+  refreshSignalViewerWindow();
+  // Seed a row for this position right away: updateDisplays() only pushes
+  // rows while playback is advancing, so a seek made while paused would
+  // otherwise leave the waterfall blank until Play.
+  if (!svSpectrumDb.empty()) {
+    pushWaterfallRow(svWaterfallRows, svSpectrumDb, kWaterfallMaxRows);
+    svLastWaterfallPlayhead = svPlayheadSample;
+  }
+}
+
+void AppState::rebuildSignalViewerAmplitude() {
+  svAmplitudeEnvelope.clear();
+  if (!svSource) return;
+  const SampleBuffer& data = svSource->data();
+  const size_t total = data.size();
+  if (total == 0) return;
+
+  // Peak (not average) per bucket: a short burst inside a mostly quiet
+  // recording should still be plainly visible in the overview.
+  constexpr size_t kMaxBuckets = 2048;
+  const size_t buckets = std::min(kMaxBuckets, total);
+  svAmplitudeEnvelope.resize(buckets);
+  for (size_t b = 0; b < buckets; ++b) {
+    const size_t lo = static_cast<size_t>(static_cast<uint64_t>(b) * total / buckets);
+    size_t hi = static_cast<size_t>(static_cast<uint64_t>(b + 1) * total / buckets);
+    hi = std::max(hi, lo + 1);
+    float peak = 0.0f;
+    for (size_t i = lo; i < hi && i < total; ++i) {
+      peak = std::max(peak, std::abs(data[i]));
+    }
+    svAmplitudeEnvelope[b] = peak;
+  }
 }
 
 void AppState::startSweep() {

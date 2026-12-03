@@ -24,14 +24,18 @@ struct VisualizationTabState {
   bool showSpectrum = true;
   bool showWaterfall = true;
   bool showIQ = true;
+  // Off by default so TX/RX keep their existing layout; the Signal Viewer
+  // turns it on (see drawSignalViewerVisualizationPanel) since inspecting a
+  // recorded burst's envelope is a primary use there.
+  bool showAmplitude = false;
   bool showPhase = true;
   bool showInstFreq = true;
   bool showConstellation = false;
 
   SpectrumViewState spectrumView;
   WaterfallViewState waterfallView;
-  // I/Q, Phase, and Instantaneous Frequency all derive from the same
-  // triggered sample window, so they share one trigger (and one set of
+  // I/Q, Amplitude, Phase, and Instantaneous Frequency all derive from the
+  // same triggered sample window, so they share one trigger (and one set of
   // trigger controls) instead of each independently re-deriving it. They
   // also share one X-axis zoom/pan link and one sample-selection cursor, so
   // zooming or Ctrl+clicking a sample in any one of them is reflected in
@@ -40,6 +44,7 @@ struct VisualizationTabState {
   // own fit/zoom state (ConstellationViewState) instead of joining that link.
   TriggerState trigger;
   TimeDomainViewState iqView;
+  TimeDomainViewState amplitudeView;
   PhaseViewState phaseView;
   InstFreqViewState instFreqView;
   ConstellationViewState constellationView;
@@ -146,11 +151,80 @@ void drawTimeRangeReadout(const TimeRangeSelection& sel, const Sample* data, siz
               st.clippingCount, st.clippingPct);
 }
 
+// Signal Viewer only: after the time-domain plots have drawn, look at where
+// their shared X viewport ended up. Unlike TX/RX (live rolling buffers, where
+// there is simply no older data to fetch), the whole recording is in memory,
+// so a viewport that runs past the currently loaded window can be satisfied
+// by reloading: grow the window for a zoom-out, or slide it for a pan. This
+// is what keeps H-/wheel/pan showing real samples instead of blank space.
+void handleSignalViewerViewport(AppState& state, VisualizationTabState& tab, size_t count, bool& frozen) {
+  SharedXAxisLink& xLink = tab.timeDomainXLink;
+  if (!state.svSource || count == 0) return;
+  const double dataMax = static_cast<double>(count - 1);
+  // Leave sub-pixel overshoot from ImPlot alone; only react once the view
+  // really extends beyond the loaded samples.
+  if (xLink.min >= -0.5 && xLink.max <= dataMax + 0.5) return;
+
+  const size_t total = state.svSource->totalSamples();
+  if (total == 0) return;
+
+  double absMin = static_cast<double>(state.svWindowStart) + xLink.min;
+  double absMax = static_cast<double>(state.svWindowStart) + xLink.max;
+  const double last = static_cast<double>(total - 1);
+  // Clamp the requested viewport to the recording so panning at either end
+  // stops at the first/last sample rather than showing zeros outside it.
+  if (absMin < 0.0) {
+    absMax -= absMin;
+    absMin = 0.0;
+  }
+  if (absMax > last) {
+    absMin -= (absMax - last);
+    absMax = last;
+  }
+  absMin = std::max(0.0, absMin);
+  absMax = std::min(last, absMax);
+  const double span = absMax - absMin;
+  if (!(span > 0.0)) return;
+
+  // Zoom-out widened the X range past the loaded data: grow the window to
+  // cover it. Panning keeps the old window size and just moves its right
+  // edge (svPlayheadSample) to the new viewport end. The extra couple of
+  // samples and the ceil() absorb fractional ImPlot coordinates, so the
+  // remapped view can't land just outside the reloaded window and make this
+  // handler fire again on the next frame.
+  const size_t viewSamples = static_cast<size_t>(std::ceil(span)) + 2;
+  const size_t newWindow = std::clamp<size_t>(std::max(state.svWindowSamples, viewSamples), size_t{1}, total);
+  const size_t newPlayhead = static_cast<size_t>(std::ceil(absMax));
+
+  if (newWindow == state.svWindowSamples && newPlayhead == state.svPlayheadSample) return;
+
+  state.svWindowSamples = newWindow;
+  state.svPlayheadSample = newPlayhead;
+  frozen = true; // keep the inspected view from scrolling away under the cursor
+  state.seekSignalViewer(newPlayhead);
+
+  // The freshly loaded window has a new absolute start, so translate the
+  // viewport we were showing into its local coordinates. Leave xManual set
+  // so the count change from a zoom-out doesn't make drawLineView() re-fit
+  // and throw this range away.
+  xLink.min = absMin - static_cast<double>(state.svWindowStart);
+  xLink.max = absMax - static_cast<double>(state.svWindowStart);
+  xLink.xManual = true;
+  // The cached "previous limits" used by the H+/H- buttons still describe the
+  // old local domain; drop them so a click right after a reload can't zoom
+  // around the wrong range.
+  tab.iqView.zoom.valid = false;
+  tab.amplitudeView.zoom.valid = false;
+  tab.phaseView.zoom.valid = false;
+  tab.instFreqView.zoom.valid = false;
+}
+
 VisualizationRequest drawVisualizationWindow(const char* windowTitle, VisualizationTabState& tab,
                                               const std::vector<Sample>& timeDomain,
                                               const std::vector<float>& spectrumDb,
                                               const std::deque<WaterfallRow>& waterfallRows, double sampleRateHz,
-                                              double centerFreqHz, bool& frozen, int signalGeneration) {
+                                              double centerFreqHz, bool& frozen, int signalGeneration,
+                                              bool allowTrigger, AppState* svState) {
   VisualizationRequest request;
   // The signal itself (not just the sample window sliding forward) changed
   // discontinuously since last frame -- e.g. a new file was loaded or the TX
@@ -168,6 +242,8 @@ VisualizationRequest drawVisualizationWindow(const char* windowTitle, Visualizat
   ImGui::Checkbox("Waterfall", &tab.showWaterfall);
   sameLineOrWrap(wrapButtonWidth("I/Q"));
   ImGui::Checkbox("I/Q", &tab.showIQ);
+  sameLineOrWrap(wrapButtonWidth("Amplitude"));
+  ImGui::Checkbox("Amplitude", &tab.showAmplitude);
   sameLineOrWrap(wrapButtonWidth("Phase"));
   ImGui::Checkbox("Phase", &tab.showPhase);
   sameLineOrWrap(wrapButtonWidth("Inst. freq"));
@@ -204,11 +280,23 @@ VisualizationRequest drawVisualizationWindow(const char* windowTitle, Visualizat
     ImGui::PopID();
   }
 
-  if (tab.showIQ || tab.showPhase || tab.showInstFreq || tab.showConstellation) {
+  if (tab.showIQ || tab.showAmplitude || tab.showPhase || tab.showInstFreq || tab.showConstellation) {
     ImGui::SeparatorText("Time domain");
     ImGui::PushID("timedomain");
-    bool resetFromTrigger = drawTriggerControls(tab.trigger) || signalChanged;
-    auto [triggeredData, triggeredCount] = applyTrigger(timeDomain, tab.trigger);
+    // Signal Viewer uses the whole loaded window: its navigation (zoom/pan)
+    // grows/shifts that window, while a fixed trigger sub-window would keep
+    // showing the same 2000 samples no matter how far out you zoom.
+    bool resetFromTrigger = signalChanged;
+    const Sample* triggeredData = timeDomain.data();
+    size_t triggeredCount = timeDomain.size();
+    if (allowTrigger) {
+      resetFromTrigger |= drawTriggerControls(tab.trigger);
+      auto triggered = applyTrigger(timeDomain, tab.trigger);
+      triggeredData = triggered.first;
+      triggeredCount = triggered.second;
+    } else {
+      tab.trigger.enabled = false; // no trigger level line when navigation drives the window
+    }
 
     drawTimeMarkerControls(tab.timeDomainMarkers, triggeredData, triggeredCount, sampleRateHz);
     drawTimeRangeReadout(tab.timeDomainRangeSelection, triggeredData, triggeredCount, sampleRateHz);
@@ -218,6 +306,13 @@ VisualizationRequest drawVisualizationWindow(const char* windowTitle, Visualizat
       ImGui::PushID("iq");
       plotIQLines("##iq", triggeredData, triggeredCount, tab.iqView, resetFromTrigger, tab.timeDomainXLink,
                   tab.timeDomainMarkers, tab.timeDomainRangeSelection, tab.trigger);
+      ImGui::PopID();
+    }
+    if (tab.showAmplitude) {
+      ImGui::Text("Amplitude |A|");
+      ImGui::PushID("amplitude");
+      plotAmplitudeLine("##amplitude", triggeredData, triggeredCount, tab.amplitudeView, resetFromTrigger,
+                        tab.timeDomainXLink, tab.timeDomainMarkers, tab.timeDomainRangeSelection);
       ImGui::PopID();
     }
     if (tab.showPhase) {
@@ -239,6 +334,9 @@ VisualizationRequest drawVisualizationWindow(const char* windowTitle, Visualizat
       ImGui::PushID("constellation");
       plotConstellation("##constellation", triggeredData, triggeredCount, tab.constellationView, resetFromTrigger);
       ImGui::PopID();
+    }
+    if (svState && (tab.showIQ || tab.showAmplitude || tab.showPhase || tab.showInstFreq)) {
+      handleSignalViewerViewport(*svState, tab, triggeredCount, frozen);
     }
     ImGui::PopID();
   }
@@ -275,7 +373,8 @@ void drawTxVisualizationPanel(AppState& state) {
   static VisualizationTabState tab;
   VisualizationRequest req =
       drawVisualizationWindow("TX", tab, state.txTimeDomain, state.txSpectrumDb, state.txWaterfallRows,
-                               state.sampleRateHz, state.txCenterFreqHz, state.txFrozen, state.txSignalGeneration);
+                               state.sampleRateHz, state.txCenterFreqHz, state.txFrozen, state.txSignalGeneration,
+                               /*allowTrigger=*/true, /*svState=*/nullptr);
   if (req.retuneRequested) applyCenterFreqRetune(state, req.retuneToHz, /*isTx=*/true);
 }
 
@@ -286,16 +385,22 @@ void drawRxVisualizationPanel(AppState& state) {
       // device stream) -- 0 is a constant, so this never forces a re-fit
       // beyond the initial one already handled by the hadData transition.
       drawVisualizationWindow("RX", tab, state.rxTimeDomain, state.rxSpectrumDb, state.rxWaterfallRows,
-                               state.sampleRateHz, state.rxCenterFreqHz, state.rxFrozen, 0);
+                               state.sampleRateHz, state.rxCenterFreqHz, state.rxFrozen, 0, /*allowTrigger=*/true,
+                               /*svState=*/nullptr);
   if (req.retuneRequested) applyCenterFreqRetune(state, req.retuneToHz, /*isTx=*/false);
 }
 
 void drawSignalViewerVisualizationPanel(AppState& state) {
   static VisualizationTabState tab;
+  static bool amplitudeEnabledByDefault = false;
+  if (!amplitudeEnabledByDefault) {
+    tab.showAmplitude = true;
+    amplitudeEnabledByDefault = true;
+  }
   VisualizationRequest req =
       drawVisualizationWindow("Signal Viewer", tab, state.svTimeDomain, state.svSpectrumDb, state.svWaterfallRows,
-                               state.svActiveRateHz, state.svCenterFreqHz, state.svFrozen,
-                               state.svSignalGeneration);
+                               state.svActiveRateHz, state.svCenterFreqHz, state.svFrozen, state.svSignalGeneration,
+                               /*allowTrigger=*/false, /*svState=*/&state);
   // No device to retune -- this mode works without one -- so a marker's
   // "-> Center freq" just updates the display reference used for the axis.
   if (req.retuneRequested) state.svCenterFreqHz = req.retuneToHz;

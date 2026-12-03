@@ -113,16 +113,27 @@ bool PlutoDevice::open(const DeviceConfig& cfg, std::string& errorOut) {
     errorOut = "Failed to connect to PlutoSDR at URI '" + uri + "'";
     return false;
   }
-  // See the member comment in pluto_device.h: TX/RX streaming each get their
-  // own independent connection to the same device, so one direction's
-  // buffer teardown can't desync the IIOD protocol connection the other
-  // direction is actively streaming on.
-  txCtx_ = iio_create_context_from_uri(uri.c_str());
-  rxCtx_ = iio_create_context_from_uri(uri.c_str());
-  if (!txCtx_ || !rxCtx_) {
-    errorOut = "Failed to open dedicated PlutoSDR RX/TX streaming connections at URI '" + uri + "'";
-    close();
-    return false;
+  // See the member comment in pluto_device.h: for network URIs TX/RX
+  // streaming each get their own independent connection to the same device,
+  // so one direction's buffer teardown can't desync the IIOD protocol
+  // connection the other direction is actively streaming on.
+  //
+  // Over USB that is impossible -- libusb can only claim the interface once,
+  // so a second context creation fails with "Unable to claim interface" (and
+  // iio_context_clone() is documented as unsupported for usb: contexts).
+  // Both streaming roles therefore reuse ctx_ there.
+  const bool usbBackend = uri.rfind("usb:", 0) == 0;
+  if (usbBackend) {
+    txCtx_ = ctx_;
+    rxCtx_ = ctx_;
+  } else {
+    txCtx_ = iio_create_context_from_uri(uri.c_str());
+    rxCtx_ = iio_create_context_from_uri(uri.c_str());
+    if (!txCtx_ || !rxCtx_) {
+      errorOut = "Failed to open dedicated PlutoSDR RX/TX streaming connections at URI '" + uri + "'";
+      close();
+      return false;
+    }
   }
 
   phy_ = iio_context_find_device(ctx_, "ad9361-phy");
@@ -182,18 +193,15 @@ bool PlutoDevice::checkAlive() {
 void PlutoDevice::close() {
   stopTx();
   stopRx();
-  if (ctx_) {
-    iio_context_destroy(ctx_);
-    ctx_ = nullptr;
-  }
-  if (txCtx_) {
-    iio_context_destroy(txCtx_);
-    txCtx_ = nullptr;
-  }
-  if (rxCtx_) {
-    iio_context_destroy(rxCtx_);
-    rxCtx_ = nullptr;
-  }
+  // txCtx_/rxCtx_ are aliases of ctx_ for usb URIs, so preserve the pointers
+  // and destroy each distinct context exactly once.
+  iio_context* primary = ctx_;
+  iio_context* tx = txCtx_;
+  iio_context* rx = rxCtx_;
+  ctx_ = txCtx_ = rxCtx_ = nullptr;
+  if (primary) iio_context_destroy(primary);
+  if (tx && tx != primary) iio_context_destroy(tx);
+  if (rx && rx != primary && rx != tx) iio_context_destroy(rx);
   phy_ = txDev_ = rxDev_ = nullptr;
   txChanI_ = txChanQ_ = rxChanI_ = rxChanQ_ = nullptr;
 }
